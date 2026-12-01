@@ -48,6 +48,9 @@ class Store extends EventEmitter {
     this.sessions = new Map();
     this.dismissed = new Set();
     this.waiters = new Map(); // pendingId -> { sessionId, pending, input, resolve }
+    // session id -> { keys, ids, running }: team entries dropped from the list, so
+    // their late events neither bring them back nor create new rows.
+    this.evicted = new Map();
     this.seq = 0;
   }
 
@@ -105,6 +108,7 @@ class Store extends EventEmitter {
     const tool = evt.tool_name;
     const input = evt.tool_input || {};
     const agent = evt.agent_id ? evt.agent_type || 'subagent' : '';
+    const agentId = evt.agent_id || ''; // '' = the main agent
 
     switch (name) {
       case 'SessionStart':
@@ -112,9 +116,11 @@ class Store extends EventEmitter {
         return null;
 
       case 'UserPromptSubmit':
-        this._cancelAll(s.id);
+        // Only the main agent's own prompts: subagents may still be waiting on theirs.
+        this._cancelAll(s.id, '');
         if (evt.session_title) s.title = clip(evt.session_title, 80);
-        s.state = 'working';
+        s.stopped = false;
+        s.state = s.pending.length ? s.pending[0].kind : 'working';
         s.note = '';
         // A finished task list belongs to the previous piece of work.
         if (s.progress && s.progress.done === s.progress.total) {
@@ -122,7 +128,11 @@ class Store extends EventEmitter {
           s.progress = null;
         }
         // A new request starts a new team, unless subagents are still at work.
-        if (!s.team.some((a) => a.status === 'running')) s.team = [];
+        if (!s.team.some((a) => a.status === 'running') && !s.teamGoneRunning) {
+          s.team = [];
+          s.teamGone = 0;
+          this.evicted.delete(s.id);
+        }
         // Claude Code hands some events to the model as if the user typed them
         // (a background task finishing). Show those as what they are, not as "You".
         const note = systemNotice(evt.prompt);
@@ -147,6 +157,8 @@ class Store extends EventEmitter {
           s.progress = progress(s.tasks);
         }
         this._movedOn(s, evt);
+        // The main agent is at it again without a new prompt (a Stop hook sent it on).
+        if (!agentId) s.stopped = false;
         if (AGENT_TOOLS.has(tool)) this._teamCall(s, evt);
         // Plan mode hands its plan over here (and in planFilePath, when it saved one).
         if (tool === 'ExitPlanMode' && (input.plan || input.planFilePath)) {
@@ -154,9 +166,9 @@ class Store extends EventEmitter {
         }
         const key = evt.tool_use_id;
         if (!key || !s.steps.some((st) => st.key === key)) {
-          this._step(s, { kind: 'tool', key, tool, agent, status: 'running', ...describe(tool, input) });
+          this._step(s, { kind: 'tool', key, tool, agent, agentId, status: 'running', ...describe(tool, input) });
         }
-        if (!s.pending.length) s.state = 'working';
+        this._working(s);
         return null;
       }
 
@@ -170,10 +182,15 @@ class Store extends EventEmitter {
           // A question answered in the editor comes back with `answers` added, so
           // its input no longer matches; the tool name is enough there.
           const same = w.sig === sig || (w.pending.kind === 'question' && w.pending.tool === tool);
-          if (same) this._settle(id, null, 'working');
+          // Another agent may be waiting on the very same command: only this agent's card goes.
+          // One call ran, so one card goes (the oldest): the same agent may have asked twice.
+          if (same && w.agentId === agentId) {
+            this._settle(id, null, 'working');
+            break;
+          }
         }
         let st = evt.tool_use_id && s.steps.find((x) => x.key === evt.tool_use_id);
-        if (!st) st = this._step(s, { kind: 'tool', key: evt.tool_use_id, tool, agent, ...describe(tool, input) });
+        if (!st) st = this._step(s, { kind: 'tool', key: evt.tool_use_id, tool, agent, agentId, ...describe(tool, input) });
         st.status = failed ? 'failed' : 'done';
         if (typeof evt.duration_ms === 'number') st.ms = evt.duration_ms;
         if (failed && evt.error) st.error = clip(evt.error, 400);
@@ -186,7 +203,7 @@ class Store extends EventEmitter {
           // The session went on to carry out its own plan: no builder for it.
           s.plan.underway = true;
         }
-        if (!s.pending.length) s.state = 'working';
+        this._working(s);
         return null;
       }
 
@@ -244,11 +261,22 @@ class Store extends EventEmitter {
         return null;
       }
 
+      // The main agent's turn is over. Subagents (a workflow, background agents)
+      // may still be at work or waiting on the user: the session is done once
+      // the last of them stops and nothing waits (see _working).
       case 'Stop':
-        this._cancelAll(s.id);
-        for (const st of s.steps) if (st.status === 'running') st.status = 'done';
-        s.state = 'done';
+        this._cancelAll(s.id, '');
+        for (const st of s.steps) if (st.status === 'running' && !st.agentId) st.status = 'done';
+        // Its Agent calls are over too: one that never got an agent (denied or
+        // blocked in the editor) never started. Late news of it revives it.
+        for (const a of s.team) if (a.status === 'running' && a.key && !a.id) this._teamUnstarted(a, 'Did not start');
+        s.stopped = true;
         s.note = '';
+        if (s.pending.length) s.state = s.pending[0].kind;
+        else {
+          s.state = 'working';
+          this._working(s);
+        }
         if (evt.last_assistant_message) {
           this._step(s, { kind: 'message', title: clip(evt.last_assistant_message, 1500) });
         }
@@ -264,6 +292,7 @@ class Store extends EventEmitter {
       // From the plugin module: one of your model rules chose this subagent's model.
       case 'Routed': {
         const key = evt.tool_use_id || null;
+        if (this._evicted(s, key, null)) return null;
         const a = (key && s.team.find((x) => x.key === key)) || this._teamAdd(s, { key });
         if (typeof evt.model === 'string') a.model = team.shortModel(evt.model);
         a.routed = typeof evt.family === 'string' ? evt.family : true;
@@ -277,6 +306,14 @@ class Store extends EventEmitter {
 
       case 'SubagentStop':
         this._teamStop(s, evt);
+        if (agentId) {
+          // It is gone: nothing it asked for can still be answered, and its tools are over.
+          for (const [id, w] of [...this.waiters]) {
+            if (w.sessionId === s.id && w.agentId === agentId) this._settle(id, null, 'working');
+          }
+          for (const st of s.steps) if (st.status === 'running' && st.agentId === agentId) st.status = 'done';
+        }
+        if (s.state === 'working') this._working(s);
         return null;
 
       default:
@@ -306,6 +343,7 @@ class Store extends EventEmitter {
         decision: { behavior: 'deny', message: 'The user denied this from Agent Huddle.' },
       });
       this._markDenied(w);
+      if (AGENT_TOOLS.has(p.tool)) this._teamDenied(w);
     } else if (p.kind === 'question' && resp.type === 'answers' && resp.answers && typeof resp.answers === 'object') {
       // AskUserQuestion is answered by allowing it with the answers filled in.
       out = hso({
@@ -589,8 +627,15 @@ class Store extends EventEmitter {
   // SubagentStart and SubagentStop (agent_id = agentId). Each event joins the
   // entry the others made, and only makes one when there is none to join.
 
+  //
+  // With several subagents at once, pairing a SubagentStart with an Agent call
+  // is a guess (oldest first). The Agent call's result (agentId) is the real
+  // link: a wrong guess is undone there, and an agent whose entry was taken
+  // gets its own entry back.
+
   _teamAdd(s, fields) {
     const a = {
+      uid: ++this.seq, // stable, for the renderer (key and id can be missing or change)
       key: null, // tool_use_id of the Agent call
       id: null, // agent id
       type: '',
@@ -600,6 +645,8 @@ class Store extends EventEmitter {
       verdict: null, // 'pass' | 'fail' | 'warn' | null
       summary: '',
       message: '',
+      stopped: false, // status/verdict/summary/message came from SubagentStop of `id`
+      callFailed: false, // the Agent call itself failed
       startedAt: Date.now(),
       endedAt: null,
       ...fields,
@@ -608,32 +655,111 @@ class Store extends EventEmitter {
     a.task = s.progress && s.progress.done < s.progress.total ? s.progress.label : '';
     this._teamName(s, a);
     s.team.push(a);
-    if (s.team.length > MAX_TEAM) s.team.splice(0, s.team.length - MAX_TEAM);
+    // Too many to list: drop the oldest finished one (counted in teamGone), a running one only if
+    // all run (counted in teamGoneRunning until its SubagentStop, so prefer one whose id is known).
+    if (s.team.length > MAX_TEAM) {
+      let i = s.team.findIndex((x) => x.status !== 'running');
+      if (i < 0) i = Math.max(0, s.team.findIndex((x) => x.id));
+      const [x] = s.team.splice(i, 1);
+      const gone = this._goneOf(s);
+      if (x.key) gone.keys.add(x.key);
+      if (x.id) gone.ids.add(x.id);
+      if (x.status !== 'running') s.teamGone = (s.teamGone || 0) + 1;
+      else if (x.id) {
+        gone.running.add(x.id);
+        s.teamGoneRunning = (s.teamGoneRunning || 0) + 1;
+      }
+    }
     return a;
   }
 
-  // Label, family and round, from what is known so far.
+  _goneOf(s) {
+    let g = this.evicted.get(s.id);
+    if (!g) this.evicted.set(s.id, (g = { keys: new Set(), ids: new Set(), running: new Set() }));
+    return g;
+  }
+
+  // An event about a team entry that was dropped from the list.
+  _evicted(s, key, id) {
+    const g = this.evicted.get(s.id);
+    return !!g && ((key && g.keys.has(key)) || (id && g.ids.has(id)));
+  }
+
+  // An Agent call that never got an agent (denied, blocked): it no longer counts as running.
+  _teamUnstarted(a, why) {
+    Object.assign(a, { status: 'failed', verdict: null, summary: why, endedAt: Date.now(), unstarted: true });
+  }
+
+  // The user denied an Agent call in Huddle: its entry (newest match still without an agent) ends.
+  _teamDenied(w) {
+    const s = this.sessions.get(w.sessionId);
+    if (!s) return;
+    const input = w.input || {};
+    for (let i = s.team.length - 1; i >= 0; i--) {
+      const a = s.team[i];
+      if (a.status !== 'running' || a.id || !a.key) continue;
+      if ((input.description || '') !== a.description) continue;
+      if (input.subagent_type && a.type && input.subagent_type !== a.type) continue;
+      this._teamUnstarted(a, 'Denied');
+      return;
+    }
+  }
+
+  // Label, family and round, from what is known so far. Only a step of the same
+  // family that had finished when this one started is an earlier round; ones
+  // running alongside are peers (a workflow fanning out reviewers).
   _teamName(s, a) {
     a.label = team.label(a.description, a.type);
     a.family = team.family(a.description, a.type);
     a.round =
       a.family === 'other'
         ? 1
-        : 1 + s.team.filter((x) => x !== a && x.family === a.family && x.task === a.task && x.startedAt <= a.startedAt).length;
+        : 1 +
+          s.team.filter((x) => x !== a && x.family === a.family && x.task === a.task && x.endedAt != null && x.endedAt <= a.startedAt)
+            .length;
   }
 
-  // The newest running entry still missing `field`, of this type when known.
+  // The oldest running entry still missing `field`, of this type when known.
   _teamUnclaimed(s, field, type) {
-    for (let i = s.team.length - 1; i >= 0; i--) {
-      const x = s.team[i];
-      if (x.status === 'running' && !x[field] && (!type || !x.type || x.type === type)) return x;
+    return s.team.find((x) => x.status === 'running' && !x[field] && (!type || !x.type || x.type === type)) || null;
+  }
+
+  // What SubagentStart/Stop told about entry x's agent.
+  _idSide(x) {
+    const { id, stopped, status, verdict, summary, message, endedAt } = x;
+    return { id, stopped, status, verdict, summary, message, endedAt };
+  }
+
+  _clearIdSide(x) {
+    x.id = null;
+    if (!x.stopped) return;
+    x.stopped = false;
+    if (!x.callFailed) Object.assign(x, { status: 'running', verdict: null, summary: '', message: '', endedAt: null });
+  }
+
+  _putIdSide(x, side) {
+    // Taken for unstarted, but an agent turned up after all.
+    if (x.unstarted && side.id) {
+      Object.assign(x, { unstarted: false, status: 'running', verdict: null, summary: '', endedAt: null });
     }
-    return null;
+    x.id = side.id;
+    if (side.stopped && !x.callFailed) {
+      const { status, verdict, summary, message, endedAt } = side;
+      Object.assign(x, { stopped: true, status, verdict, summary, message, endedAt });
+    }
+  }
+
+  // Give entry a's agent an entry of its own again (it was paired with a by mistake).
+  _teamSplit(s, a, side) {
+    const b = this._teamAdd(s, { type: a.type, startedAt: a.startedAt });
+    this._putIdSide(b, side);
+    return b;
   }
 
   _teamCall(s, evt) {
     const input = evt.tool_input || {};
     const key = evt.tool_use_id || null;
+    if (this._evicted(s, key, null)) return;
     let a = (key && s.team.find((x) => x.key === key)) || this._teamUnclaimed(s, 'key', input.subagent_type);
     if (!a) a = this._teamAdd(s, { key, description: input.description || '', type: input.subagent_type || '' });
     a.key = a.key || key;
@@ -647,25 +773,42 @@ class Store extends EventEmitter {
 
   _teamCalled(s, evt, failed) {
     const r = evt.tool_response && typeof evt.tool_response === 'object' ? evt.tool_response : {};
+    // A late result of an entry dropped from the list: it must not come back as running.
+    if (this._evicted(s, evt.tool_use_id, r.agentId)) return;
     this._teamCall(s, evt);
     const a = s.team.find((x) => x.key === evt.tool_use_id) || s.team.at(-1);
     if (!a) return;
-    if (r.agentId) {
-      // SubagentStart/Stop may have made an entry of their own first: fold it in.
+    if (r.agentId && a.id !== r.agentId) {
+      // a holds a guessed agent (or none): take it off, and take the real one.
+      let mine = a.id ? this._idSide(a) : null;
+      if (mine) this._clearIdSide(a);
+      let side = { id: r.agentId, stopped: false };
       const early = s.team.find((x) => x !== a && x.id === r.agentId);
       if (early) {
-        if (early.status !== 'running') Object.assign(a, { status: early.status, verdict: early.verdict, summary: early.summary, message: early.message, endedAt: early.endedAt });
-        s.team.splice(s.team.indexOf(early), 1);
+        side = this._idSide(early);
+        this._clearIdSide(early);
+        if (!early.key) s.team.splice(s.team.indexOf(early), 1); // made by SubagentStart/Stop alone: fold it in
+        else if (mine) {
+          // Two calls got each other's agents: swap (its own result corrects it again if need be).
+          this._putIdSide(early, mine);
+          mine = null;
+        }
       }
-      a.id = r.agentId;
+      this._putIdSide(a, side);
+      if (mine) this._teamSplit(s, a, mine);
+    } else if (failed && !r.agentId && a.id) {
+      // The pairing cannot be checked, and a failed call shows its failure: the agent keeps its own entry.
+      const mine = this._idSide(a);
+      this._clearIdSide(a);
+      this._teamSplit(s, a, mine);
     }
     if (r.resolvedModel) a.model = team.shortModel(r.resolvedModel);
-    if (failed && a.status === 'running') Object.assign(a, { status: 'failed', verdict: 'fail', endedAt: Date.now() });
+    if (failed && a.status === 'running') Object.assign(a, { status: 'failed', verdict: 'fail', endedAt: Date.now(), callFailed: true });
   }
 
   _teamStart(s, evt) {
     const id = evt.agent_id;
-    if (!id || s.team.some((x) => x.id === id)) return;
+    if (!id || s.team.some((x) => x.id === id) || this._evicted(s, null, id)) return;
     const a = this._teamUnclaimed(s, 'id', evt.agent_type);
     if (a) {
       a.id = id;
@@ -675,11 +818,21 @@ class Store extends EventEmitter {
 
   _teamStop(s, evt) {
     const id = evt.agent_id;
+    if (this._evicted(s, null, id)) {
+      // Dropped from the list while running: it now counts as done.
+      const g = this.evicted.get(s.id);
+      if (g.running.delete(id)) {
+        s.teamGoneRunning--;
+        s.teamGone = (s.teamGone || 0) + 1;
+      }
+      return;
+    }
     let a = (id && s.team.find((x) => x.id === id)) || this._teamUnclaimed(s, 'id', evt.agent_type);
     if (!a) a = this._teamAdd(s, { id, type: evt.agent_type || '' });
     a.id = a.id || id || null;
     const text = String(evt.last_assistant_message || '');
     Object.assign(a, {
+      stopped: true,
       status: 'done',
       verdict: team.verdict(text),
       summary: team.summary(text),
@@ -712,6 +865,7 @@ class Store extends EventEmitter {
     this.builders.delete(id);
     for (const [builderId, pid] of [...this.builders]) if (pid === id) this.builders.delete(builderId);
     this.outbox.delete(id);
+    this.evicted.delete(id);
     if (this.dismissed.size > 500) this.dismissed.clear();
     this.dismissed.add(id);
     if (this.sessions.delete(id)) this._changed();
@@ -745,6 +899,9 @@ class Store extends EventEmitter {
         tasks: [],
         progress: null, // { done, total, label } when the agent keeps a task list
         team: [], // subagents of the current piece of work, see team.js
+        teamGone: 0, // finished subagents dropped from `team` to keep it short
+        teamGoneRunning: 0, // running ones dropped (only when all of the list ran), until they stop
+        stopped: false, // the main agent's turn is over (Stop); subagents may still run
         plan: null, // { path?, text?, title, at, sent?: { to, toName, status, at } }
         modSeenAt: 0, // last time this session's plugin module asked for its inbox
         startedAt: Date.now(),
@@ -786,7 +943,11 @@ class Store extends EventEmitter {
     step.id = ++this.seq;
     step.at = Date.now();
     s.steps.push(step);
-    if (s.steps.length > MAX_STEPS) s.steps.splice(0, s.steps.length - MAX_STEPS);
+    // Trim the oldest finished step: running ones are still counted (otherRunningShells).
+    while (s.steps.length > MAX_STEPS) {
+      const i = s.steps.findIndex((st) => st.status !== 'running');
+      s.steps.splice(i >= 0 ? i : 0, 1);
+    }
     return step;
   }
 
@@ -804,6 +965,7 @@ class Store extends EventEmitter {
 
   _pend(s, pending, input, agentId, suggestions) {
     pending.id = ++this.seq;
+    pending.agentId = agentId || ''; // the renderer names a subagent after its team row
     s.pending.push(pending);
     s.state = s.pending[0].kind;
     let resolve;
@@ -835,15 +997,23 @@ class Store extends EventEmitter {
         s.state = nextState;
         const p = w.pending;
         s.note = nextState !== 'attention' ? '' : p.kind === 'question' ? 'Has a question for you' : `Wants to: ${p.title || p.tool}`;
+        if (nextState === 'working') this._working(s);
       }
     }
     w.resolve(out);
     this._changed();
   }
 
-  _cancelAll(sessionId) {
+  // Back at work, unless the main agent has stopped and no subagent runs or waits.
+  _working(s) {
+    if (s.pending.length) return;
+    s.state = s.stopped && !s.teamGoneRunning && !s.team.some((a) => a.status === 'running') ? 'done' : 'working';
+  }
+
+  // agentId: only that agent's requests ('' = the main agent); omitted: all of them.
+  _cancelAll(sessionId, agentId) {
     for (const [id, w] of [...this.waiters]) {
-      if (w.sessionId === sessionId) this._settle(id, null, 'working');
+      if (w.sessionId === sessionId && (agentId === undefined || w.agentId === agentId)) this._settle(id, null, 'working');
     }
   }
 
@@ -853,7 +1023,7 @@ class Store extends EventEmitter {
     const d = describe(w.pending.tool, w.input);
     for (let i = s.steps.length - 1; i >= 0; i--) {
       const st = s.steps[i];
-      if (st.status === 'running' && st.tool === w.pending.tool && st.detail === d.detail) {
+      if (st.status === 'running' && st.tool === w.pending.tool && st.detail === d.detail && (st.agentId || '') === w.agentId) {
         st.status = 'denied';
         return;
       }

@@ -252,6 +252,162 @@ test('dismissed buddies stay away until the user prompts again', () => {
   assert.equal(store.snapshot().length, 1);
 });
 
+// ---- many subagents at once (dynamic workflows) ----
+
+const bashAs = (agent_id, command, extra = {}) => ({ tool_name: 'Bash', tool_input: { command }, agent_id, agent_type: 'general-purpose', ...extra });
+
+test('Stop and a new prompt only release the main agent\'s own requests', async () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  const sub = store.handle(ev('PermissionRequest', bashAs('b1', 'npm test')), 'wait');
+  const main = store.handle(ev('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } }), 'wait');
+  let subSettled = false;
+  sub.promise.then(() => (subSettled = true));
+
+  store.handle(ev('Stop'));
+  assert.equal(await main.promise, null);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subSettled, false);
+  const [s] = store.snapshot();
+  assert.equal(s.pending.length, 1);
+  assert.equal(s.state, 'permission'); // not 'done' while a subagent waits
+
+  store.handle(ev('UserPromptSubmit', { prompt: 'and also' }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subSettled, false);
+  assert.equal(s.pending.length, 1);
+  assert.equal(s.state, 'permission');
+  sub.cancel();
+});
+
+test('Stop leaves subagent steps running, and the session is done when the last subagent stops', async () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(ev('SubagentStart', { agent_id: 'b1', agent_type: 'general-purpose' }));
+  store.handle(ev('PreToolUse', bashAs('b1', 'npm test', { tool_use_id: 'tb' })));
+  store.handle(ev('PreToolUse', { tool_name: 'Read', tool_input: { file_path: 'a' }, tool_use_id: 'tm' }));
+  store.handle(ev('Stop', { last_assistant_message: 'started the workers' }));
+  const [s] = store.snapshot();
+  assert.equal(s.steps.find((st) => st.key === 'tb').status, 'running');
+  assert.equal(s.steps.find((st) => st.key === 'tm').status, 'done');
+  assert.equal(s.state, 'working');
+
+  // A subagent's request after Stop, answered: still not done, b1 runs.
+  const held = store.handle(ev('PermissionRequest', bashAs('b1', 'npm run x')), 'wait');
+  store.answer(s.pending[0].id, { type: 'allow' });
+  await held.promise;
+  assert.equal(s.state, 'working');
+
+  store.handle(ev('PostToolUse', bashAs('b1', 'npm test', { tool_use_id: 'tb' })));
+  assert.equal(s.state, 'working');
+  store.handle(ev('SubagentStop', { agent_id: 'b1', agent_type: 'general-purpose', last_assistant_message: 'DONE' }));
+  assert.equal(s.state, 'done');
+});
+
+test('PostToolUse only releases the waiting card of the agent whose tool ran', async () => {
+  const store = new Store();
+  const a = store.handle(ev('PermissionRequest', bashAs('A', 'npm test')), 'wait');
+  const b = store.handle(ev('PermissionRequest', bashAs('B', 'npm test')), 'wait');
+  let bSettled = false;
+  b.promise.then(() => (bSettled = true));
+  store.handle(ev('PostToolUse', bashAs('A', 'npm test', { tool_use_id: 'ta' })));
+  assert.equal(await a.promise, null);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(bSettled, false);
+  assert.equal(store.snapshot()[0].pending.length, 1);
+  b.cancel();
+});
+
+test('denying one agent\'s command marks that agent\'s step, not an identical one', () => {
+  const store = new Store();
+  store.handle(ev('PreToolUse', bashAs('B', 'npm test', { tool_use_id: 'tB' })));
+  store.handle(ev('PreToolUse', bashAs('A', 'npm test', { tool_use_id: 'tA' })));
+  store.handle(ev('PermissionRequest', bashAs('B', 'npm test')), 'wait');
+  const [s] = store.snapshot();
+  store.answer(s.pending[0].id, { type: 'deny' });
+  assert.equal(s.steps.find((st) => st.key === 'tB').status, 'denied');
+  assert.equal(s.steps.find((st) => st.key === 'tA').status, 'running');
+});
+
+test('SubagentStop releases that subagent\'s held prompts and ends its steps', async () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(ev('SubagentStart', { agent_id: 'B', agent_type: 'general-purpose' }));
+  store.handle(ev('PreToolUse', { tool_name: 'Edit', tool_input: { file_path: 'a.js' }, tool_use_id: 'te', agent_id: 'B', agent_type: 'general-purpose' }));
+  const held = store.handle(ev('PermissionRequest', { tool_name: 'Edit', tool_input: { file_path: 'a.js' }, agent_id: 'B', agent_type: 'general-purpose' }), 'wait');
+  const other = store.handle(ev('PermissionRequest', bashAs('C', 'ls')), 'wait');
+  store.handle(ev('SubagentStop', { agent_id: 'B', agent_type: 'general-purpose', last_assistant_message: 'DONE' }));
+  assert.equal(await held.promise, null);
+  const [s] = store.snapshot();
+  assert.equal(s.pending.length, 1); // C's card stays
+  assert.equal(s.steps.find((st) => st.key === 'te').status, 'done');
+  other.cancel();
+  store.handle(ev('Stop'));
+  assert.equal(s.state, 'done');
+});
+
+test('a subagent\'s card carries its agent id, so the team row can name it', () => {
+  const store = new Store();
+  const held = store.handle(ev('PermissionRequest', bashAs('a7', 'ls')), 'wait');
+  const p = store.snapshot()[0].pending[0];
+  assert.equal(p.agentId, 'a7');
+  assert.equal(p.agent, 'general-purpose');
+  held.cancel();
+});
+
+test('running steps survive the step-history trim, so running shells are still counted', () => {
+  const store = new Store();
+  store.handle(ev('PreToolUse', bashAs('X', 'npm test', { tool_use_id: 'tx' })));
+  store.handle(ev('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf build' }, tool_use_id: 'tp' }));
+  store.handle(ev('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'rm -rf build' } }), 'wait');
+  assert.equal(store.otherRunningShells('s1'), 1);
+  for (let i = 0; i < 320; i++) {
+    const r = { tool_name: 'Read', tool_input: { file_path: `f${i}` }, tool_use_id: `r${i}`, agent_id: 'Y' };
+    store.handle(ev('PreToolUse', r));
+    store.handle(ev('PostToolUse', r));
+  }
+  const [s] = store.snapshot();
+  assert.ok(s.steps.length <= 300);
+  assert.equal(store.otherRunningShells('s1'), 1);
+});
+
+test('start detection: two shell prompts held on one Claude Code process release neither', () => {
+  const { StartWatch } = require('../src/started');
+  const w = new StartWatch();
+  const bash = (pid) => ({ pid, name: 'bash.exe' });
+  const waits = [
+    { id: 'B', sessionId: 's', pid: 42 },
+    { id: 'A', sessionId: 's', pid: 42 },
+  ];
+  let kids = [];
+  const other = () => 0;
+  assert.deepEqual(w.started(waits, () => kids, other, 0), []); // baseline
+  kids = [bash(100)]; // A was allowed in the editor: one shell, but whose?
+  w.started(waits, () => kids, other, 100);
+  assert.deepEqual(w.started(waits, () => kids, other, 1200), []);
+  // A single held prompt is still released as before.
+  const one = new StartWatch();
+  one.started([waits[1]], () => [], other, 0);
+  one.started([waits[1]], () => [bash(100)], other, 100);
+  assert.deepEqual(one.started([waits[1]], () => [bash(100)], other, 1200), ['A']);
+});
+
+test('renderer: the ask box keeps its state when other requests come and go', () => {
+  const view = require('../src/renderer/view');
+  const p = { id: 7 };
+  assert.equal(view.askKey({ pending: [p] }), view.askKey({ pending: [p, { id: 8 }] }));
+  assert.notEqual(view.askKey({ pending: [p] }), view.askKey({ pending: [{ id: 8 }] }));
+  assert.equal(view.askKey({ pending: [] }), null);
+});
+
+test('renderer: a subagent\'s card is named after its team row', () => {
+  const view = require('../src/renderer/view');
+  const s = { team: [{ id: 'a7', label: 'Review store.js' }] };
+  assert.equal(view.askAgent(s, { agent: 'general-purpose', agentId: 'a7' }), 'Review store.js');
+  assert.equal(view.askAgent(s, { agent: 'general-purpose', agentId: 'zz' }), 'general-purpose');
+  assert.equal(view.askAgent(s, { agent: '' }), '');
+});
+
 // ---- the real hook script against the real server ----
 
 function runHook(home, payload, wait) {
@@ -322,4 +478,51 @@ test('hook script: end to end through the server', async () => {
     server.close();
     server.closeAllConnections();
   }
+});
+
+// ---- skeptic cases: the main agent after Stop, and identical requests ----
+
+test('after Stop, a main-agent tool call (a Stop hook sent it on) shows the session working', () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'fix it' }));
+  store.handle(ev('Stop', { last_assistant_message: 'done?' }));
+  const [s] = store.snapshot();
+  assert.equal(s.state, 'done');
+  // No new prompt: a blocking Stop hook continues the turn.
+  store.handle(ev('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 't2' }));
+  assert.equal(s.steps.at(-1).status, 'running');
+  assert.equal(s.state, 'working');
+});
+
+test('after Stop, a main-agent permission allowed in Huddle leaves the session working', () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'fix it' }));
+  store.handle(ev('Stop', {}));
+  const t = { tool_name: 'Bash', tool_input: { command: 'rm x' }, tool_use_id: 't3' };
+  store.handle(ev('PreToolUse', t));
+  store.handle(ev('PermissionRequest', t), 'wait');
+  const [s] = store.snapshot();
+  store.answer(s.pending[0].id, { type: 'allow' });
+  assert.equal(s.state, 'working');
+});
+
+test('one finished call releases one card when the same agent asked twice for the same command', async () => {
+  const store = new Store();
+  const bash = (extra = {}) => ({ tool_name: 'Bash', tool_input: { command: 'npm test' }, agent_id: 'A', agent_type: 'general-purpose', ...extra });
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(ev('PreToolUse', bash({ tool_use_id: 't1' })));
+  store.handle(ev('PreToolUse', bash({ tool_use_id: 't2' })));
+  const p1 = store.handle(ev('PermissionRequest', bash()), 'wait');
+  const p2 = store.handle(ev('PermissionRequest', bash()), 'wait');
+  let p2Settled = false;
+  p2.promise.then(() => (p2Settled = true));
+  // t1 was allowed in the editor and ran; t2 still waits for an answer.
+  store.handle(ev('PostToolUse', bash({ tool_use_id: 't1' })));
+  assert.equal(await p1.promise, null);
+  await new Promise((r) => setImmediate(r));
+  const [s] = store.snapshot();
+  assert.equal(p2Settled, false);
+  assert.equal(s.pending.length, 1);
+  assert.equal(s.steps.find((st) => st.key === 't2').status, 'running');
+  p2.cancel();
 });

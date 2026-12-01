@@ -1,6 +1,6 @@
 {
   "name": "agent-huddle",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "An always-on-top box for your Claude Code agents: one card per session, permissions answered in place, subagents, quota, and plans built in the background.",
   "main": "src/main.js",
   "private": true,

@@ -465,11 +465,8 @@ function watchStarts() {
 function checkStarts(waits) {
   checkingStarts = true;
   try {
-    const kids = new Map(); // pid -> children, one snapshot per Claude Code process
-    for (const w of waits) {
-      if (!kids.has(w.pid)) kids.set(w.pid, focus.children(w.pid));
-      if (starts.check(w.id, kids.get(w.pid), store.otherRunningShells(w.sessionId))) store.releaseStarted(w.id);
-    }
+    const ids = starts.started(waits, (pid) => focus.children(pid), (sid) => store.otherRunningShells(sid));
+    for (const id of ids) store.releaseStarted(id);
   } catch (err) {
     console.error('[huddle] start check failed:', err.message);
   } finally {

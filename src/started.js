@@ -14,7 +14,8 @@
 // Known limits: a parallel `run_in_background` command started while the
 // prompt waits, or a subagent's command, can look like the prompt's own
 // command; the card is then released early (Claude Code still asks in the
-// editor, so nothing is lost but the huddle's buttons for that prompt).
+// editor, so nothing is lost but the huddle's buttons for that prompt). With
+// two or more shell prompts held on one process nothing is released here.
 
 const SHELLS = new Set(['bash.exe', 'sh.exe', 'zsh.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash', 'sh', 'zsh']);
 const isShell = (name) => SHELLS.has(String(name || '').toLowerCase());
@@ -44,6 +45,26 @@ class StartWatch {
     for (const pid of [...t.firstSeen.keys()]) if (!fresh.has(pid)) t.firstSeen.delete(pid); // it ended
     const lasting = [...t.firstSeen.values()].filter((at) => now - at >= LASTING_MS).length;
     return lasting > Math.max(0, otherRunning);
+  }
+
+  // waits: [{ id, sessionId, pid }] held shell prompts; childrenOf(pid) -> [{ pid, name }];
+  // otherRunning(sessionId) -> count. Returns the ids of prompts whose command started.
+  // All subagents share their session's Claude Code process, so when more than
+  // one shell prompt is held on a process a new shell cannot be told apart:
+  // none of them is released (each still goes when its tool runs or the agent
+  // moves on).
+  started(waits, childrenOf, otherRunning, now = Date.now()) {
+    const byPid = new Map();
+    for (const w of waits) byPid.set(w.pid, [...(byPid.get(w.pid) || []), w]);
+    const out = [];
+    for (const [pid, held] of byPid) {
+      const kids = childrenOf(pid); // one snapshot per Claude Code process
+      for (const w of held) {
+        // Always checked, so each prompt keeps its own baseline up to date.
+        if (this.check(w.id, kids, otherRunning(w.sessionId), now) && held.length === 1) out.push(w.id);
+      }
+    }
+    return out;
   }
 
   // Forget prompts that are no longer waiting.

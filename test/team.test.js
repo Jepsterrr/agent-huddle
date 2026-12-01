@@ -112,6 +112,150 @@ test('store: a failed Agent call fails its entry; a new prompt starts a new team
   assert.equal(store.snapshot()[0].team.length, 0);
 });
 
+// ---- many subagents at once (dynamic workflows) ----
+
+const start = (id) => ev('SubagentStart', { agent_id: id, agent_type: 'general-purpose' });
+const stop = (id, msg) => ev('SubagentStop', { agent_id: id, agent_type: 'general-purpose', last_assistant_message: msg });
+const post = (id, desc, agentId) => ev('PostToolUse', { ...call(id, desc), tool_response: { agentId, status: 'completed' } });
+const rows = (store) => store.snapshot()[0].team.map((a) => [a.key, a.id, a.label, a.status, a.message]);
+const running = (store) => store.snapshot()[0].team.filter((a) => a.status === 'running').length;
+
+test('store: over the cap, finished subagents go first and are still counted', () => {
+  const { teamCounts } = require('../src/renderer/view');
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  for (let i = 0; i < 3; i++) store.handle(ev('PreToolUse', call(`r${i}`, `Long job ${i}`)));
+  for (let i = 0; i < 50; i++) {
+    // Workflow agents of another type, so they are not paired with the long jobs.
+    store.handle(ev('SubagentStart', { agent_id: `d${i}`, agent_type: 'Explore' }));
+    store.handle(ev('SubagentStop', { agent_id: `d${i}`, agent_type: 'Explore', last_assistant_message: 'DONE' }));
+  }
+  const s = store.snapshot()[0];
+  assert.equal(s.team.length, 40);
+  assert.deepEqual(s.team.slice(0, 3).map((a) => a.key), ['r0', 'r1', 'r2']);
+  assert.deepEqual(teamCounts(s), { running: 3, done: 50 });
+  assert.equal(require('../src/renderer/view').teamCountText(s), '3 running, 50 done');
+});
+
+test('store: concurrent same-type subagents are paired in order and repaired by agentId', () => {
+  // Natural order: the first start belongs to the first call.
+  let store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(start('a1'));
+  store.handle(start('a2'));
+  store.handle(ev('PreToolUse', call('t1', 'Alpha')));
+  store.handle(ev('PreToolUse', call('t2', 'Beta')));
+  store.handle(stop('a1', 'alpha result'));
+  assert.deepEqual(rows(store).map((r) => [r[2], r[3]]), [['Alpha', 'done'], ['Beta', 'running']]);
+
+  // Starts in the other order: wrong at first, right once the results say who is who.
+  store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(ev('PreToolUse', call('t1', 'Review X')));
+  store.handle(ev('PreToolUse', call('t2', 'Implement Y')));
+  store.handle(start('a2'));
+  store.handle(start('a1'));
+  store.handle(stop('a1', 'X approved'));
+  store.handle(stop('a2', 'DONE Y built'));
+  store.handle(post('t1', 'Review X', 'a1'));
+  store.handle(post('t2', 'Implement Y', 'a2'));
+  assert.deepEqual(rows(store), [
+    ['t1', 'a1', 'Review X', 'done', 'X approved'],
+    ['t2', 'a2', 'Implement Y', 'done', 'DONE Y built'],
+  ]);
+  assert.equal(running(store), 0);
+
+  // Starts reversed, and t1's result arrives while t2's agent still runs.
+  store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(start('a2'));
+  store.handle(start('a1'));
+  store.handle(ev('PreToolUse', call('t1', 'Alpha')));
+  store.handle(ev('PreToolUse', call('t2', 'Beta')));
+  store.handle(stop('a1', 'alpha result'));
+  store.handle(post('t1', 'Alpha', 'a1'));
+  assert.equal(running(store), 1); // Beta, once
+  store.handle(stop('a2', 'beta result'));
+  store.handle(post('t2', 'Beta', 'a2'));
+  assert.deepEqual(rows(store), [
+    ['t1', 'a1', 'Alpha', 'done', 'alpha result'],
+    ['t2', 'a2', 'Beta', 'done', 'beta result'],
+  ]);
+});
+
+test('store: a workflow subagent claimed by mistake gets its own row back', () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(start('w1'));
+  store.handle(start('x'));
+  store.handle(start('w2'));
+  store.handle(ev('PreToolUse', call('t1', 'Explore X')));
+  store.handle(stop('x', 'x result'));
+  store.handle(post('t1', 'Explore X', 'x'));
+  const t = store.snapshot()[0].team;
+  assert.equal(t.length, 3);
+  assert.deepEqual(t.find((a) => a.key === 't1') && [t.find((a) => a.key === 't1').id, t.find((a) => a.key === 't1').status], ['x', 'done']);
+  assert.deepEqual(t.filter((a) => a.status === 'running').map((a) => a.id).sort(), ['w1', 'w2']);
+
+  // A background call whose agent never started yet must not take w's id either.
+  store.handle(ev('PreToolUse', call('t9', 'Explore docs')));
+  store.handle(post('t9', 'Explore docs', 'a9'));
+  const ids = store.snapshot()[0].team.map((a) => a.id).sort();
+  assert.deepEqual(ids, ['a9', 'w1', 'w2', 'x']);
+});
+
+test('store: a failed Agent call does not keep another subagent\'s card', () => {
+  let store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(start('w1'));
+  store.handle(ev('PreToolUse', call('t1', 'Alpha')));
+  store.handle(ev('PostToolUseFailure', { ...call('t1', 'Alpha'), error: 'boom' }));
+  store.handle(stop('w1', 'workflow result'));
+  let t = store.snapshot()[0].team;
+  assert.deepEqual(t.map((a) => [a.label, a.status]), [['Alpha', 'failed'], ['general-purpose', 'done']]);
+  assert.equal(t[1].message, 'workflow result');
+
+  store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(start('a2'));
+  store.handle(ev('PreToolUse', call('t1', 'Alpha')));
+  store.handle(ev('PreToolUse', call('t2', 'Beta')));
+  store.handle(ev('PostToolUseFailure', { ...call('t1', 'Alpha'), error: 'boom' }));
+  store.handle(stop('a2', 'beta result'));
+  store.handle(post('t2', 'Beta', 'a2'));
+  t = store.snapshot()[0].team;
+  assert.deepEqual(t.map((a) => [a.label, a.status, a.message]), [['Alpha', 'failed', ''], ['Beta', 'done', 'beta result']]);
+});
+
+test('store: parallel reviewers are peers, not rounds', () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  for (let i = 1; i <= 4; i++) store.handle(ev('PreToolUse', call(`t${i}`, `Review area ${i}`)));
+  assert.deepEqual(store.snapshot()[0].team.map((a) => a.round), [1, 1, 1, 1]);
+});
+
+test('store: team rows get a stable id of their own, also without key or agent id', () => {
+  const store = new Store();
+  store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+  store.handle(ev('Routed', { model: 'haiku' }));
+  store.handle(ev('SubagentStop', { last_assistant_message: 'one' }));
+  store.handle(ev('SubagentStop', { last_assistant_message: 'two' }));
+  const uids = store.snapshot()[0].team.map((a) => a.uid);
+  assert.ok(uids.every((u) => u != null));
+  assert.equal(new Set(uids).size, uids.length);
+});
+
+test('renderer: the dots are redrawn when a label or model arrives', () => {
+  const { dotsKey } = require('../src/renderer/view');
+  const a = { status: 'running', round: 1, label: 'general-purpose', model: '' };
+  assert.notEqual(dotsKey([a]), dotsKey([{ ...a, label: 'Review risk.js', model: 'opus' }]));
+});
+
+test('verdict: "0 issues" is not a failure', () => {
+  assert.equal(verdict('Review complete: 0 issues found. LGTM'), 'pass');
+  assert.equal(verdict('Found 3 issues in error handling'), 'fail');
+});
+
 test('summary is the first readable line, label falls back to the type', () => {
   assert.equal(summary('## Result\n\n**Spec review:** ✅ compliant'), 'Spec review: compliant');
   assert.equal(summary('Status: DONE\n\nAdded retry with backoff.'), 'Added retry with backoff.');
@@ -123,3 +267,111 @@ test('summary is the first readable line, label falls back to the type', () => {
   assert.equal(label('', 'superpowers:code-reviewer'), 'code-reviewer');
   assert.equal(label('', ''), 'subagent');
 });
+
+// ---- skeptic cases: Agent calls that never start, and late events of evicted rows ----
+{
+  const { teamCounts } = require('../src/renderer/view');
+  const running = (s) => s.team.filter((a) => a.status === 'running').length;
+  // Foreground subagent whose SubagentStop lands before its Agent call's PostToolUse.
+  const finishedResultLate = (store, i) => {
+    store.handle(ev('PreToolUse', call('k' + i, 'task ' + i)));
+    store.handle(ev('SubagentStart', { agent_id: 'a' + i, agent_type: 'general-purpose' }));
+    store.handle(ev('SubagentStop', { agent_id: 'a' + i, agent_type: 'general-purpose', last_assistant_message: 'ok' }));
+  };
+  const result = (i) => ev('PostToolUse', { ...call('k' + i, 'task ' + i), tool_response: { agentId: 'a' + i } });
+
+  test('an Agent call denied in Huddle ends its row, and Stop reaches done', async () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    store.handle(ev('PreToolUse', call('K1', 'Review the diff')));
+    const held = store.handle(ev('PermissionRequest', call('K1', 'Review the diff')), 'wait');
+    const [s] = store.snapshot();
+    store.answer(s.pending[0].id, { type: 'deny' });
+    await held.promise;
+    assert.equal(running(s), 0);
+    assert.equal(s.team[0].summary, 'Denied');
+    // No SubagentStart, PostToolUse or SubagentStop ever comes.
+    store.handle(ev('Stop', { last_assistant_message: 'ok, not reviewing' }));
+    assert.equal(s.state, 'done');
+  });
+
+  test('an Agent call blocked in the editor (no further events) does not keep the session working', () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    store.handle(ev('PreToolUse', call('K1', 'Review the diff')));
+    store.handle(ev('Stop', { last_assistant_message: 'done' }));
+    const [s] = store.snapshot();
+    assert.equal(s.state, 'done');
+    assert.equal(s.team[0].summary, 'Did not start');
+    // Later turns are not held up by it either.
+    for (let i = 0; i < 3; i++) {
+      store.handle(ev('UserPromptSubmit', { prompt: 'next ' + i }));
+      store.handle(ev('Stop', {}));
+      assert.equal(s.state, 'done');
+    }
+  });
+
+  test('an Agent call taken for unstarted at Stop comes back when its agent turns up late', () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    store.handle(ev('PreToolUse', call('K1', 'Task')));
+    store.handle(ev('Stop', {}));
+    const [s] = store.snapshot();
+    assert.equal(s.state, 'done');
+    store.handle(ev('PostToolUse', { ...call('K1', 'Task'), tool_response: { agentId: 'A1' } }));
+    assert.equal(s.team.length, 1);
+    assert.equal(s.team[0].status, 'running');
+    assert.equal(s.state, 'working');
+    store.handle(ev('SubagentStop', { agent_id: 'A1', agent_type: 'general-purpose', last_assistant_message: 'ok' }));
+    assert.equal(s.team[0].status, 'done');
+    assert.equal(s.state, 'done');
+  });
+
+  test('a late result of an evicted finished agent does not bring it back as running', () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    finishedResultLate(store, 0); // k0's result is still in flight
+    for (let i = 1; i <= 40; i++) {
+      finishedResultLate(store, i);
+      store.handle(result(i));
+    }
+    const [s] = store.snapshot();
+    assert.equal(s.teamGone, 1); // k0, the oldest finished, was dropped
+    store.handle(result(0));
+    store.handle(ev('Stop', { last_assistant_message: 'all done' }));
+    assert.equal(s.team.length, 40);
+    assert.deepEqual(teamCounts(s), { running: 0, done: 41 });
+    assert.equal(s.state, 'done');
+  });
+
+  test('a late result of an evicted finished agent does not push a running one off a full list', () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    finishedResultLate(store, 0);
+    for (let i = 1; i <= 40; i++) {
+      store.handle(ev('PreToolUse', call('k' + i, 'task ' + i)));
+      store.handle(ev('SubagentStart', { agent_id: 'a' + i, agent_type: 'general-purpose' }));
+    }
+    const [s] = store.snapshot();
+    store.handle(result(0));
+    assert.ok(s.team.some((a) => a.id === 'a1'));
+    assert.deepEqual(teamCounts(s), { running: 40, done: 1 });
+  });
+
+  test('a running agent dropped from a full list is still counted, and done once it stops', () => {
+    const store = new Store();
+    store.handle(ev('UserPromptSubmit', { prompt: 'go' }));
+    for (let i = 0; i <= 40; i++) store.handle(ev('SubagentStart', { agent_id: 'W' + i, agent_type: 'general-purpose' }));
+    const [s] = store.snapshot();
+    assert.equal(s.team.length, 40);
+    assert.deepEqual(teamCounts(s), { running: 41, done: 0 });
+    store.handle(ev('Stop', {}));
+    assert.equal(s.state, 'working');
+    store.handle(ev('SubagentStop', { agent_id: 'W0', agent_type: 'general-purpose', last_assistant_message: 'ok' }));
+    assert.equal(s.team.length, 40); // no new row for the dropped one
+    assert.deepEqual(teamCounts(s), { running: 40, done: 1 });
+    for (let i = 1; i <= 40; i++) store.handle(ev('SubagentStop', { agent_id: 'W' + i, agent_type: 'general-purpose', last_assistant_message: 'ok' }));
+    assert.deepEqual(teamCounts(s), { running: 0, done: 41 });
+    assert.equal(s.state, 'done');
+  });
+}

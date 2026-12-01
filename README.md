@@ -5,6 +5,8 @@ A small always-on-top box where every Claude Code agent gets its own buddy, so y
 - **One card per session** with its own buddy, what the agent is doing right now and a progress bar. If the agent keeps a task list you see `3/5` and the current task; otherwise just that it is working.
 - **Click a card** to see exactly what the agent does, step by step. The agent's answers are shown with light formatting (bold, code, lists). Notices that a background agent has finished show as a grey line, not as something you wrote.
 - **Subagents:** when an agent works through subagents (an implementer, a reviewer, an explorer, as in the superpowers skills), the card shows one small dot per subagent: green passed, red did not pass, yellow at work. The line under the name says who is working, on which model, and which round it is when a step comes back (an implementer fixing what a reviewer found). It turns yellow when the same step has come round three times. Open the card for one line per subagent with its model, time and the gist of its answer; click a line for the whole answer. Like the risk label, this is a reading for you and never changes what the agents do.
+  - **Many at once** (a dynamic workflow, background agents): each subagent's permission requests are its own. The card names it after its task, a request from one never clears another's, and the main agent stopping leaves them waiting. The session only shows as done once the last subagent has stopped and nothing waits.
+  - The list keeps the 40 most recent; when it is full, finished ones go first, and the card counts them all (`12 running, 48 done`). Parallel reviewers or explorers are peers, not rounds of the same step.
 - **Plans get built in the background:** when a session writes a plan (a Markdown file in a `plans` folder, as superpowers does in `docs/superpowers/plans/`, or a plan from plan mode), its card says `Plan ready` when it is done. Open the card and click `Build`, or turn on `Build plans automatically` in Settings (off by default): Huddle starts a background Claude Code session (`claude --bg`, named `build: <plan>`) in the same folder that carries out the plan.
   - The builder works in a git worktree of its own before it changes files, so your working copy is untouched; nothing is merged without you.
   - Its permission questions come to the huddle, on its own card. Its subagents show there too.
@@ -73,6 +75,7 @@ Try it without Claude Code: start the app and run `npm run demo`. Three fake age
 - **Hidden from screen sharing.** The box is invisible to screen sharing, recordings and screenshots. You can turn that off in the menu.
 - **You answer where you are.** A permission request is always in two places at once: in the agent's own window and in the box. Whoever answers first wins, and the other place lets go by itself. If you answer `Yes` in VS Code to a command that takes a long time, the card still disappears within a couple of seconds: the app sees that Claude Code has started the command (a new shell under the agent's process). If you walk away mid-question, the buttons stay in the box.
 - **Agents that died** (crash, closed window) are cleaned up by themselves within ten seconds.
+- **The same command asked twice by one agent at once:** Claude Code's permission request carries no id of its own call, so when one of the two runs, Huddle lets go of the older card. If it was the other one that ran, your answer to the card that stays reaches a request that is already gone, and the editor asks instead. With two shell prompts held for the same agent process, neither is released early by a started shell; they wait for an answer or the command's result.
 - **Plans** (plan mode) are always approved in the editor. The buddy only shows that the agent is waiting.
 - **If you move the folder** (clone install) you must run `npm run install-hooks` again, since the hook points to `hooks/hook.js` here.
 - **The hooks never download anything.** If the Electron runtime is missing, the app simply is not started.
@@ -120,7 +123,7 @@ When it starts, the app writes its port and a random token to `~/.agent-huddle/r
 | `src/risk.js`, `src/diff.js` | Risk labels and diffs for permission cards |
 | `src/team.js`, `src/routing.js` | Subagent roles and verdicts; model rules |
 | `src/builder.js` | Starting and following background builders |
-| `src/main.js`, `src/renderer/` | The Electron app and the box |
+| `src/main.js`, `src/renderer/` | The Electron app and the box (`view.js`: the box's small readings of a session, tested in Node) |
 
 Tests: `npm test`.
 

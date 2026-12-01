@@ -376,9 +376,7 @@ function renderPlan(c, s) {
 // ---- the team: the session's subagents (see src/team.js) ----
 
 const VERDICT_WORD = { pass: 'passed', fail: 'did not pass', warn: 'done, with concerns' };
-const LOOP_ROUND = 3; // the same step this many times on one task: worth a look
-
-const teamState = (a) => (a.status === 'running' ? 'run' : a.status === 'failed' ? 'fail' : a.verdict || 'done');
+const { LOOP_ROUND, teamState, askKey, dotsKey, askAgent, teamCounts, teamCountText } = window.HuddleView;
 const ago = (ms) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`);
 
 function teamMeta(a) {
@@ -394,7 +392,8 @@ function renderDots(c, s) {
   const box = c.refs.dots;
   const t = s.team || [];
   const MAX = 10;
-  const key = t.map((a) => `${teamState(a)}${a.round >= LOOP_ROUND ? '!' : ''}`).join('');
+  const { running, done } = teamCounts(s);
+  const key = `${dotsKey(t)}|${running}/${done}`;
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.textContent = '';
@@ -405,13 +404,15 @@ function renderDots(c, s) {
     d.title = `${a.label}${a.model ? ` · ${a.model}` : ''}${a.verdict ? ` · ${VERDICT_WORD[a.verdict]}` : a.status === 'running' ? ' · working' : ''}`;
     box.append(d);
   }
-  if (t.length > MAX) box.prepend(el('span', 'tmore', `+${t.length - MAX}`));
+  // Many subagents (a workflow): say how many, since only the last few have a dot.
+  if (t.length > MAX || s.teamGone) box.prepend(el('span', 'tmore', teamCountText(s)));
 }
 
 // The opened card: one line per subagent; a click shows its last message.
 function renderTeam(c, s) {
   const box = c.refs.team;
   box.textContent = '';
+  if (s.teamGone) box.append(el('div', 'tsum', `${teamCountText(s)} (oldest finished not listed)`));
   for (const a of s.team) {
     const row = el('div', 'trow');
     row.dataset.v = teamState(a);
@@ -419,7 +420,7 @@ function renderTeam(c, s) {
     const head = el('div', 'thead');
     head.append(el('span', 'tmark'), el('span', 'tlabel', a.label), el('span', 'tmeta', teamMeta(a)));
     row.append(head);
-    const key = a.key || a.id;
+    const key = a.uid ?? a.key ?? a.id;
     const open = c.teamOpen.has(key);
     if (a.summary && !open) row.append(el('div', 'tsum', a.summary));
     if (open && a.message) {
@@ -467,15 +468,26 @@ function activity(s) {
 // half-typed answers survive the constant stream of updates.
 function renderAsk(c, s) {
   const p = s.pending[0] || null;
-  const key = p ? `${p.id}:${s.pending.length}` : null;
-  if (key === c.shownPending) return;
+  const key = askKey(s);
+  const more = s.pending.length > 1 ? `+${s.pending.length - 1} more waiting after this` : '';
+  if (key === c.shownPending) {
+    // Other agents' requests come and go: only the count line changes.
+    if (c.moreEl) {
+      c.moreEl.textContent = more;
+      c.moreEl.hidden = !more;
+    }
+    return;
+  }
   c.shownPending = key;
   const box = c.refs.ask;
   box.textContent = '';
   box.hidden = !p;
+  c.moreEl = null;
   if (!p) return;
   box.append(...(p.kind === 'question' ? questionParts(s, p) : permissionParts(s, p)));
-  if (s.pending.length > 1) box.append(el('div', 'more', `+${s.pending.length - 1} more waiting after this`));
+  c.moreEl = el('div', 'more', more);
+  c.moreEl.hidden = !more;
+  box.append(c.moreEl);
   c.li.scrollIntoView({ block: 'nearest' });
 }
 
@@ -560,7 +572,7 @@ function permissionParts(s, p) {
   const head = el('div', 'ask-head');
   // Who is asking comes first: a subagent's request is easy to mistake for the main agent's.
   if (p.agent) {
-    const who = el('span', 'ask-agent', `subagent · ${p.agent}`);
+    const who = el('span', 'ask-agent', `subagent · ${askAgent(s, p)}`);
     who.title = `Asked by a subagent (${p.agent}), not the main agent`;
     head.append(who);
   }

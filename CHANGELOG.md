@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.2
+
+**Many subagents at once** (dynamic workflows, background agents)
+- Stop and a new prompt cancel only the main agent's own requests. Subagents' cards stay, their steps are not marked done, and the session shows as done only once the last subagent has stopped and nothing waits. A main agent that goes on after Stop (a Stop hook) shows as working again.
+- A finished tool call releases only its own agent's card, and only one card when the same agent asked twice.
+- Denying a command marks that agent's step denied, not another agent's identical one. A subagent that stops lets go of its cards and running steps.
+- Agent calls and subagents are paired oldest first, and the Agent call's result (its `agentId`) corrects a wrong guess, so concurrent agents no longer swap descriptions or results and a running agent no longer loses its row. A failed Agent call keeps its own failed row. An Agent call that never starts (denied, or blocked in the editor) ends as `Denied` or `Did not start` instead of running forever, and comes back if its agent turns up after all.
+- The team list keeps 40: finished agents go first, and late events of a dropped one are ignored. The card counts all of them (`12 running, 48 done`).
+- Parallel reviewers or explorers are no longer counted as rounds, so the looping warning does not fire for a fan-out. `0 issues` reads as a pass.
+- A permission card names a subagent after its task. Another agent's request no longer wipes a half-answered question or an opened diff. Dot tooltips follow a description or model that arrives late.
+- The step list never trims running steps. With two shell prompts held for one agent process, a started shell releases neither, instead of possibly the wrong one.
+
 ## 0.2.1
 
 **Requirements**

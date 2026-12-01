@@ -50,7 +50,7 @@ function verdict(text) {
   if (!head.trim()) return null;
   if (/\b(BLOCKED|NEEDS_CONTEXT)\b/.test(head)) return 'fail';
   if (/\bDONE_WITH_CONCERNS\b/.test(head)) return 'warn';
-  if (/❌|\bnot (spec[- ])?compliant\b|\bnon-compliant\b|\bchanges requested\b|\brejected\b|\bnot approved\b|\btests? fail(ed|ing|s)?\b|\b\d+ (issues|problems|gaps)\b/i.test(head)) return 'fail';
+  if (/❌|\bnot (spec[- ])?compliant\b|\bnon-compliant\b|\bchanges requested\b|\brejected\b|\bnot approved\b|\btests? fail(ed|ing|s)?\b|\b[1-9]\d* (issues|problems|gaps)\b/i.test(head)) return 'fail';
   if (/✅|\bapproved\b|\b(spec[- ])?compliant\b|\blgtm\b|\ball (\d+ )?(tests? )?pass(ed|ing)?\b|\bDONE\b/i.test(head)) return 'pass';
   return null;
 }
